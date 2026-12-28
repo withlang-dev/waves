@@ -1,0 +1,10 @@
+scenario: Native macOS window renders moving water across window sizes
+platforms: darwin
+run: with build :native
+run: ./out/bin/waves --uat
+expect exit: 0
+expect stdout contains: PASS native
+expect file out/native.png exists
+expect file out/native-break.png exists
+expect file out/native-underwater.png exists
+expect file out/native-rising.png exists

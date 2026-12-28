@@ -1,0 +1,39 @@
+# With builds, generated sites and local tool state
+/out/
+/.with/*
+!/.with/lock.json
+*.o
+*.dSYM/
+
+# Local research and downloaded reference files
+/analysis/
+/resources/*
+!/resources/a0[0-3].webp
+!/resources/d0[0-9].webp
+!/resources/d1[0-4].webp
+!/resources/lip.bin
+!/resources/sky.bin
+!/resources/spray.bin
+!/resources/vel.bin
+!/resources/vol.json
+
+# Browser tests, scripts and local dependencies
+node_modules/
+playwright-report/
+test-results/
+__pycache__/
+.venv/
+*.pyc
+*.log
+
+# Local configuration and editor files
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+/AGENTS.md
+/CLAUDE.md

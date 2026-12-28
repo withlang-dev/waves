@@ -1,0 +1,139 @@
+// Three periodic Fourier bands. The two directional peaks, seed and finite-depth
+// dispersion follow resources/sea.js and resources/webgpu/fft.js. Use one
+// 128-square grid per band on both targets. The breaker is a separate record.
+const TAU: f64 = 6.283185307179586
+
+type Pair {re: f32, im: f32} with Copy
+
+pub type Ocean {
+    length: f64,
+    source: [Pair; 16384],
+    omega: [f64; 16384],
+    magnitude: [f32; 16384],
+    field: [Pair; 16384],
+    roots: [Pair; 64],
+    reverse: [i32; 128],
+}
+
+fn uniform(mut seed: i64) -> f64:
+    // seed is in [1, 2^31), so this product always fits in 46 bits.
+    seed = (seed *% 16807) % 2147483647
+    (seed as f64) / 2147483647.0
+
+fn gaussian(mut seed: i64) -> f64:
+    let radius = sqrt(-2.0 * log(uniform(seed)))
+    radius * cos(TAU * uniform(seed))
+
+// Directional JONSWAP density for a swell of significant height 0.2 m.
+fn peak(w: f64, theta: f64, period: f64, heading: f64, spread: f64, gamma: f64, weight: f64) -> f64:
+    let p = TAU / period
+    let sigma = if w < p: 0.07 else: 0.09
+    let z = (w - p) / (sigma * p)
+    let boost = exp(log(gamma) * exp(-0.5 * z * z))
+    let ratio = p / w
+    let r4 = ratio * ratio * ratio * ratio
+    let energy = 0.0624 * 0.04 / (0.23 + 0.0336 * gamma - 0.185 / (1.9 + gamma))
+    let decay = if w > p: pow(ratio, 0.8) else: 1.0
+    let exponent = 2.0 * spread * (if decay < 0.35: 0.35 else: decay)
+    let c = cos(0.5 * (theta - heading))
+    let direction = weight * pow(if c < 0.0: - c else: c, exponent)
+    energy * r4 / w * exp(-1.25 * r4) * boost * direction
+
+pub fn sea_init(mut o: Ocean, length: f64, low: f64, high: f64, seed0: i64):
+    o.length = length
+    let dk = TAU / length
+    for j in 0 .. 64:
+        let phase = TAU * (j as f64) / 128.0
+        o.roots[j] = Pair {re: cos(phase) as f32, im: sin(phase) as f32}
+    for i in 0 .. 128:
+        var bits = i as i32
+        var reversed: i32 = 0
+        for j in 0 .. 7:
+            reversed = (reversed << 1) | (bits & 1)
+            bits = bits >> 1
+        o.reverse[i] = reversed
+
+    var seed = seed0
+    for i in 0 .. 16384:
+        let x = i & 127
+        let y = i >> 7
+        let kx = dk * ((if x < 64: x else: x - 128) as f64)
+        let ky = dk * ((if y < 64: y else: y - 128) as f64)
+        let k = sqrt(kx * kx + ky * ky)
+        // Suppress the Nyquist seam and the constant offset.
+        let distance = k / dk
+        if i == 0 or k < low or k >= high or distance >= 58.0:
+            o.source[i] = Pair {re: 0.0, im: 0.0}
+            o.omega[i] = 0.0
+            o.magnitude[i] = 0.0
+            continue
+        let theta = atan2(ky, kx)
+        let gravity = 9.81 * k * tanh(k * 2.2)
+        let w = sqrt(gravity)
+        let wind = peak(w, theta, 2.7, 0.42, 4.0, 2.2, 0.4244 * 0.85)
+        let swell = peak(w, theta, 5.2, -0.18, 14.0, 4.0, 0.9)
+        let density = (wind + swell) * (0.5 * 9.81 / w) / k
+        let amplitude = 0.5 * dk * sqrt(density * exp(- k * k * 0.0035 * 0.0035))
+        let re = gaussian(seed) * amplitude
+        let im = gaussian(seed) * amplitude
+        o.source[i] = Pair {re: re as f32, im: im as f32}
+        o.omega[i] = sqrt(gravity + 7.3e-5 * k * k * k)
+        o.magnitude[i] = k as f32
+
+// Input axes have already been bit-reversed. Each radix-2 pass combines a
+// smaller pair of inverse transforms, first across rows, then down columns.
+fn inverse(mut o: Ocean, vertical: bool):
+    for stage in 0 .. 7:
+        let half = 1 << stage
+        for lane in 0 .. 64:
+            let offset = lane & (half - 1)
+            let a = 2 * lane - offset
+            let b = a | half
+            let w: Pair = o.roots[(offset << (6 - stage)) & 63]
+            for line in 0 .. 128:
+                let ia = if vertical: ((a & 127) << 7) + line else: (line << 7) + (a & 127)
+                let ib = if vertical: ((b & 127) << 7) + line else: (line << 7) + (b & 127)
+                let lo: Pair = o.field[ia]
+                let hi: Pair = o.field[ib]
+                let u = w.re * hi.re - w.im * hi.im
+                let v = w.re * hi.im + w.im * hi.re
+                o.field[ia] = Pair {re: lo.re + u, im: lo.im + v}
+                o.field[ib] = Pair {re: lo.re - u, im: lo.im - v}
+
+pub fn sea_update(mut o: Ocean, time: f64, mut sea: [f32; 65536]):
+    for i in 0 .. 16384:
+        let x = i & 127
+        let y = i >> 7
+        let rx = (o.reverse[x] as isize) & 127
+        let ry = (o.reverse[y] as isize) & 127
+        let index = rx + (ry << 7)
+        let k: f32 = o.magnitude[i]
+        if k == 0.0:
+            o.field[index] = Pair {re: 0.0, im: 0.0}
+            continue
+        let opposite = ((128 - x) & 127) + (((128 - y) & 127) << 7)
+        let pos: Pair = o.source[i]
+        let neg: Pair = o.source[opposite]
+        let angle = o.omega[i] * time
+        let c = cos(angle) as f32
+        let s = sin(angle) as f32
+        // H(k) = h0(k) exp(-iwt) + conj(h0(-k)) exp(iwt).
+        // Pack real height and horizontal convergence |k|H in one complex FFT.
+        let re = (pos.re + neg.re) * c + (pos.im + neg.im) * s
+        let im = (pos.im - neg.im) * c + (neg.re - pos.re) * s
+        o.field[index] = Pair {re: re - k * im, im: im + k * re}
+    inverse(o, false)
+    inverse(o, true)
+
+    let scale = (128.0 / (2.0 * o.length)) as f32
+    for i in 0 .. 16384:
+        let row = i & 16256
+        let xp = row + ((i + 1) & 127)
+        let xm = row + ((i + 127) & 127)
+        let yp = (i + 128) & 16383
+        let ym = (i + 16256) & 16383
+        let crest = (o.field[i].im - (0.15 as f32)) * (5.0 as f32)
+        sea[i * 4] = o.field[i].re
+        sea[i * 4 + 1] = (o.field[xp].re - o.field[xm].re) * scale
+        sea[i * 4 + 2] = (o.field[yp].re - o.field[ym].re) * scale
+        sea[i * 4 + 3] = if crest < 0.0: 0.0 else if crest > 1.0: 1.0 else: crest

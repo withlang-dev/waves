@@ -1,0 +1,23 @@
+//! expect-stdout: observer submerged and recovered
+use camera
+
+fn main:
+    var eye = Observer {}
+    let calm = Surface {height: 0.0, air: 0.0, forward: 0.0, across: 0.0}
+    let surge = Surface {height: 0.82, air: 0.36, forward: 0.75, across: 0.22}
+    eye.follow(calm, 0.0)
+    let start_x = eye.x
+    let start_z = eye.z
+    assert(0.08 < start_z < 0.18)
+    for i in 0 .. 20: eye.follow(surge, 0.01)
+    assert(eye.depth > 0.35 and eye.wash > 0.9)
+    assert(eye.x > start_x and eye.z > start_z)
+    assert(eye.pitch > 0.1 and eye.roll > 0.01)
+    let covered_z = eye.z
+    eye.follow(surge, 0.0)
+    assert(eye.z == covered_z)
+    for i in 0 .. 400: eye.follow(calm, 0.01)
+    assert(eye.depth < -0.1 and eye.wash < 0.01)
+    assert(start_z - 0.01 < eye.z < start_z + 0.01)
+    assert(start_x - 0.02 < eye.x < start_x + 0.02)
+    print("observer submerged and recovered")

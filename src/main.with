@@ -1,0 +1,143 @@
+// One engine for the AArch64 window and the browser. The two graphics hosts
+// supply time, dimensions and the record bytes. All distances are metres.
+use record
+use crest
+use spectrum
+use camera
+
+// spray.bin uses signed millimetres and millimetres per second.
+@[repr(C)]
+type Launch { x: i16, y: i16, z: i16, vx: i16, vy: i16, vz: i16 }
+
+@[repr(C)]
+type Drop { x: f32, y: f32, z: f32, opacity: f32 }
+
+@[repr(C)]
+pub type State {
+    // Fixed GPU upload prefix. See PORT.md.
+    u: [f32; 64],
+    rows: [f32; 4096],
+    sea: [f32; 65536],
+    wind: [f32; 65536],
+    ripple: [f32; 65536],
+    drops: [Drop; 49152],
+    particles: [Launch; 321595],
+    lip: [u8; 2672640],
+    columns: Columns,
+    eye: Observer,
+    line: Crest,
+    water: Ocean,
+    medium: Ocean,
+    fine: Ocean,
+    clock: f64,
+    local: f64,
+    cycle: i32
+}
+
+@[c_export("wave_size")]
+pub fn wave_size() -> i32: size_of[State]() as i32
+
+@[c_export("wave_spray_offset")]
+pub fn wave_spray_offset() -> i32: offsetof[State](particles) as i32
+
+@[c_export("wave_lip_offset")]
+pub fn wave_lip_offset() -> i32: offsetof[State](lip) as i32
+
+@[c_export("wave_columns_offset")]
+pub fn wave_columns_offset() -> i32: offsetof[State](columns) as i32
+
+// Both hosts own one aligned, zero-initialized State per view. The three
+// record ranges are populated before init. Each call has exclusive access
+// to that state for its duration and retains no reference to it.
+@[c_export("wave_init")]
+pub fn wave_init(mut s: State):
+    s.clock = 0.0
+    s.local = -0.16
+    s.eye = Observer {}
+    s.cycle = 0
+    s.u = [0.0; 64]
+    reset_crest(s.line, s.cycle)
+    // Non-overlapping wavenumber ranges match the three recorded domains.
+    let k1 = 31.41592653589793 / 11.3
+    let k2 = 31.41592653589793 / 2.9
+    sea_init(s.water, 43.0, 0.0, k1, 7)
+    sea_init(s.medium, 11.3, k1, k2, 149)
+    sea_init(s.fine, 2.9, k2, 1.0e9, 919)
+
+// Local time varies along the crest. A strip can have particles from several
+// frames in flight at once. Keep each sample's launch velocity across redraws.
+extend Launch:
+    fn position(rows: &[f32; 4096], base_y: f64, frame: isize, slot: isize) -> Option[Drop]:
+        let world_y = base_y + (y as f64) * 0.001
+        let row = crest_index(world_y)
+        let age = (rows[row] as f64) + 0.686666667 - (frame as f64) / 30.0
+        if age < 0.0 or age > 0.55: return None
+
+        let drift = age / (1.0 + 0.65 * age)
+        let mist = ((slot % 41) as f64) / 40.0
+        let launch = (vz as f64) * 0.001 + 2.15 * mist * mist
+        let height = (rows[row + 2] as f64) * (z as f64) * 0.001 + drift * launch - 4.905 * age * age
+        if height < 0.015: return None
+
+        // The record stores relative positions and absolute velocities.
+        let origin = (rows[row + 1] as f64) - 5.617061083 * age
+        let opacity = (1.0 - age / 0.55) * (0.45 + 0.055 * ((slot % 11) as f64))
+        Some(Drop {
+            x: (origin + ((x as f64) + drift * (vx as f64)) * 0.001) as f32,
+            y: (world_y + drift * (vy as f64) * 0.001) as f32,
+            z: height as f32,
+            opacity: opacity as f32,
+        })
+
+fn spray(mut s: State) -> isize:
+    var count = 0
+    for strip in 0 .. 5:
+        let base_y = ((strip as f64) - 2.0) * 5.6548656
+        let row = crest_index(base_y + 2.8274328)
+        let newest = (((s.rows[row] as f64) + 0.686666667) * 30.0) as isize
+        // Most of the budget goes to the two strips beside the observer.
+        let budget = if strip == 1 or strip == 2: 960 else: 240
+        for frame in max(0, newest - 27) .. min(104, newest + 13):
+            let start = SPRAY_AT[frame] as isize
+            let size = (SPRAY_AT[frame + 1] as isize) - start
+            let n = min(budget, size)
+            for sample in 0 .. n:
+                let slot = start + (sample * size / n + frame * 19) % size
+                let Some(drop) = s.particles[slot].position(s.rows, base_y, frame, slot) else continue
+                s.drops[count] = drop
+                count += 1
+                if count == s.drops.len(): return count
+    count
+
+@[c_export("wave_step")]
+pub fn wave_step(mut s: State, dt: f64, width: i32, height: i32):
+    let elapsed = if dt > 0.0: min(dt, 0.1) else: 0.0
+    s.clock += elapsed
+    s.local += elapsed
+    if s.local >= 3.6:
+        s.cycle = (s.cycle + 1) % 10000
+        s.local -= 6.4
+        reset_crest(s.line, s.cycle)
+    advance_crest(s.line, s.local, s.rows)
+    sea_update(s.water, s.clock + 30.3, s.sea)
+    sea_update(s.medium, s.clock + 30.3, s.wind)
+    sea_update(s.fine, s.clock + 30.3, s.ripple)
+    s.u[0] = width as f32
+    s.u[1] = height as f32
+    s.u[2] = s.local as f32
+    s.u[3] = s.clock as f32
+    let surface = s.columns.water(s.rows, s.sea, s.wind, s.eye.x, s.eye.y)
+    s.eye.follow(surface, elapsed)
+    s.u[4] = s.eye.x as f32
+    s.u[5] = s.eye.y as f32
+    s.u[6] = s.eye.z as f32
+    s.u[7] = 2.66
+    s.u[8] = (0.052 + s.eye.pitch) as f32
+    s.u[9] = 0.46
+    s.u[10] = s.eye.roll as f32
+    s.u[11] = s.eye.depth as f32
+    s.u[12] = s.eye.wash as f32
+    s.u[13] = surface.air as f32
+    s.u[15] = (s.cycle + 1) as f32
+    let n = spray(s)
+    s.u[20] = n as f32

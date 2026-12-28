@@ -1,0 +1,129 @@
+// Propagate the crest on the 180 m strip used by the wave record. The bed
+// changes the arrival time along the crest, then each strip plays out in 3D.
+use record
+
+pub type Crest {
+    x: [f64; 1024],
+    a: [f64; 1024],
+    delay: [f64; 1024],
+    bottom: [f64; 1024],
+    slope: [f64; 1024],
+    next_x: [f64; 1024],
+    next_a: [f64; 1024],
+    dx: [f64; 1024],
+    da: [f64; 1024],
+    dt: [f64; 1024],
+    held_x: [f64; 1024],
+    held_a: [f64; 1024],
+    held_t: [f64; 1024],
+    time: f64,
+    peak: f64,
+    peel: f64
+}
+
+fn limit(x: f64, lo: f64, hi: f64) -> f64:
+    min(hi, max(lo, x))
+
+// Float offset in the packed array of (phase, X, amplitude, time shift).
+pub fn crest_index(y: f64) -> isize:
+    let row = limit((y + 90.0) * 1024.0 / 180.0, 0.0, 1023.0)
+    (row as isize) * 4
+
+fn across(i: isize) -> f64: -90.0 + ((i as f64) + 0.5) * (180.0 / 1024.0)
+
+fn local_time(c: &Crest, i: isize) -> f64:
+    let dy = across(i) - c.peak
+    c.time - (sqrt(dy * dy + 4.0) - 2.0) / c.peel
+
+fn rand_unit(mut seed: i64) -> f64:
+    seed = (seed *% 16807) % 2147483647
+    (seed as f64) / 2147483647.0
+
+pub fn reset_crest(mut c: Crest, cycle: i32):
+    c.peak = 1.0 + sin((cycle as f64) * 2.4) * 3.2
+    c.peel = 10.5 + sin((cycle as f64) * 1.3) * 2.0
+    c.time = -4.0
+    for i in 0 .. 1024:
+        let y = across(i)
+        let p = (y + 0.42 * sin(0.53 * y + 0.5) + 0.10 * sin(1.7 * y + 2.0)) / 5.6548656
+        let b = (p - floor(p)) * 288.0 + 287.5
+        let j = (b as isize) % 288
+        let k = (j + 1) % 288
+        let h = b - floor(b)
+        c.dx[i] = X_BIAS[j] + (X_BIAS[k] - X_BIAS[j]) * h
+        c.da[i] = HEIGHT_BIAS[j] + (HEIGHT_BIAS[k] - HEIGHT_BIAS[j]) * h
+        c.dt[i] = TIME_BIAS[j] + (TIME_BIAS[k] - TIME_BIAS[j]) * h
+        c.x[i] = 0.0
+        c.a[i] = 0.0
+        c.delay[i] = 0.0
+    var seed = (((cycle as f64) + 0.37) * 7919.0 + 17.0) as i64
+    for n in 0 .. 5: let _ = rand_unit(seed)
+    for n in 0 .. 16:
+        let scale = 3.0 * pow(16.0, (n as f64) / 15.0) * (0.9 + 0.2 * rand_unit(seed))
+        let k = 6.28318530718 / scale
+        let dx = 0.0091 * pow(scale, 0.75) * sqrt(-2.0 * log(rand_unit(seed) + 0.000001))
+        let da = 0.016 * sqrt(-2.0 * log(rand_unit(seed) + 0.000001))
+        let phase_x = rand_unit(seed) * 6.283
+        let phase_a = rand_unit(seed) * 6.283
+        for i in 0 .. 1024:
+            let t = across(i) * k
+            c.x[i] += dx * cos(t + phase_x)
+            c.a[i] += da * cos(t + phase_a)
+
+fn substep(mut c: Crest, h: f64):
+    let speed = 5.617
+    let p = speed * c.time - 9.5
+    let inv = 1024.0 / 180.0
+    let inv2 = inv * inv
+    for i in 0 .. 1024:
+        let left = if i == 0: 0 else: i - 1
+        let right = if i == 1023: 1023 else: i + 1
+        let cx = c.x[i]
+        var height = 0.0
+        var slope = 0.0
+        for j in 0 .. 6:
+            let k = j * 4
+            let phase = BED_MODES[k + 1] * (p + cx) + BED_MODES[k + 2] * across(i) + BED_MODES[k + 3]
+            height += BED_MODES[k] * cos(phase)
+            slope -= BED_MODES[k] * BED_MODES[k + 1] * sin(phase)
+        c.bottom[i] = height
+        c.slope[i] = slope
+        let grad = (c.x[right] - c.x[left]) * 0.5 * inv
+        let lap = (c.x[right] + c.x[left] - 2.0 * cx) * inv2
+        c.next_x[i] = cx + h * (9.81 / (2.0 * speed) * (1.15 * c.a[i] + height) + 0.5 * speed * grad * grad + 0.05 * lap - 0.06 * cx)
+    for i in 0 .. 1024:
+        let left = if i == 0: 0 else: i - 1
+        let right = if i == 1023: 1023 else: i + 1
+        let curvature = (c.next_x[left] + c.next_x[right] - 2.0 * c.next_x[i]) * inv2
+        let advection = (c.a[right] - c.a[left]) * (c.next_x[right] - c.next_x[left]) * 0.25 * inv2
+        let lap = (c.a[right] + c.a[left] - 2.0 * c.a[i]) * inv2
+        let change = speed * (2.0 / 3.0) * (curvature + advection) - 0.6 * speed * c.slope[i] / 0.96 + 0.05 * lap
+        c.next_a[i] = limit(c.a[i] + h * change, -0.32, 0.32)
+    for i in 0 .. 1024:
+        c.x[i] = c.next_x[i]
+        c.a[i] = c.next_a[i]
+        let t = local_time(c, i)
+        if t > -3.0 and t < 1.0:
+            c.delay[i] += h * limit((t + 3.0) / 1.5, 0.0, 1.0) * 1.5 * (c.a[i] - c.bottom[i] / 0.96)
+        if t < -0.6866666667:
+            c.held_t[i] = c.delay[i] - c.dt[i]
+            c.held_x[i] = c.x[i] - c.dx[i]
+            c.held_a[i] = (1.0 + c.a[i]) / (1.0 + c.da[i])
+        else if t > 0.6: c.a[i] *= 1.0 - h * 0.8
+
+pub fn advance_crest(mut c: Crest, time: f64, mut rows: [f32; 4096]):
+    while time - c.time > 0.000001:
+        let h = limit(time - c.time, 0.0, 0.0201)
+        c.time += h
+        substep(c, h)
+    for i in 0 .. 1024:
+        let t = local_time(c, i) + c.held_t[i]
+        let age = limit(t, 0.0, 4.0)
+        let height = sqrt(0.147 + 2.477 * exp(-0.15 * 5.617 * age / 0.96))
+        let ref_h = limit(1.20 - 0.16 * (age - 1.15), 0.8, 1.5)
+        let k = limit((age - 0.65) / 1.15, 0.0, 1.0)
+        let sink = 1.0 + (limit(height / ref_h, 0.0, 1.0) - 1.0) * k * k * (3.0 - 2.0 * k)
+        rows[i * 4] = t as f32
+        rows[i * 4 + 1] = (5.617061083 * time + c.held_x[i]) as f32
+        rows[i * 4 + 2] = (sink * c.held_a[i]) as f32
+        rows[i * 4 + 3] = c.dt[i] as f32

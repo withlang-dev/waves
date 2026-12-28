@@ -1,0 +1,9 @@
+scenario: the With WASM ocean fills a browser viewport and changes over time
+
+run: with build :wasm
+expect exit: 0
+run: node uat/browser.cjs
+expect exit: 0
+expect stdout contains: Browser UAT passed
+expect file out/browser.png exists
+expect file out/browser-underwater.png exists

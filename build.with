@@ -1,0 +1,32 @@
+use std.build
+
+fn host_build(ctx: ActionCtx) -> i32:
+    let cmd: List[str] = ["sh", "tools/build.sh", ctx.target_name().to_owned()]
+    ctx.process_runner().run(& cmd)
+
+fn engine(name: str, product: str) -> Target:
+    var t = target_new(.Action, name, "").output(product)
+    t.action = host_build
+    t.input("src/main.with").input("src/camera.with").input("src/record.with").input("src/spectrum.with").input("src/crest.with").input("tools/build.sh")
+
+comptime with BuildCtx as ctx:
+pub fn build -> Build:
+    let native = engine("native", "out/bin/waves").input("native/host.c").input("native/link.sh")
+    var wasm = engine("wasm", "out/site/waves.wasm").input("tools/wasm-imports.txt")
+    // Declare every staged asset so a partially removed site is rebuilt.
+    for file in ["index.html", "engine.js", "gpu.js", "app.js"]:
+        wasm = wasm.input("web/" ++ file).extra_output("out/site/" ++ file)
+    for file in ["ocean.vert", "ocean.frag", "spray.vert", "spray.frag"]:
+        wasm = wasm.input("shaders/" ++ file).extra_output("out/site/shaders/" ++ file)
+    wasm = wasm.input("data/columns.bin").extra_output("out/site/resources/columns.bin")
+    for file in ["lip.bin", "vel.bin", "spray.bin", "sky.bin"]:
+        wasm = wasm.input("resources/" ++ file).extra_output("out/site/resources/" ++ file)
+    for i in 0 .. 19:
+        let name = if i < 10: f"d0{i}" else if i < 15: f"d{i}" else: f"a0{i-15}"
+        let path = "resources/" ++ name ++ ".webp"
+        wasm = wasm.input(path.to_owned()).extra_output("out/site/" ++ path)
+    var out = ctx.new_build().add_target(native).add_target(wasm)
+    out = out.add_target(target_new(.Group, "aarch64", "").dep("native"))
+    out = out.add_target(target_new(.Group, "all", "").dep("native").dep("wasm"))
+    out = out.test("test", "test/*.with")
+    out.default("all")

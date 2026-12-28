@@ -1,0 +1,9 @@
+atan2
+sin
+cos
+log
+exp
+exp2
+pow
+tanh
+with_panic_ref

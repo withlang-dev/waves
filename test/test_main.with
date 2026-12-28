@@ -1,0 +1,15 @@
+//! expect-stdout: 104 frames, 321595 spray samples, 657924 emission events
+use record
+
+fn main:
+    var stored: i32 = 0
+    var total: i32 = 0
+    for i in 0 .. 104:
+        let count = SPRAY_AT[i + 1] - SPRAY_AT[i]
+        assert(count > 0 and count <= EMITTED[i])
+        assert(count <= 4000)
+        stored += count
+        total += EMITTED[i]
+    assert(SPRAY_AT[0] == 0)
+    assert(EMITTED[47] == 18011)
+    print(f"104 frames, {stored} spray samples, {total} emission events")

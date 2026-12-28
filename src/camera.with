@@ -1,0 +1,111 @@
+// The observer floats on the FFT swell and the recorded breaker. Integrating
+// density down each column excludes the air inside a curling lip from lift.
+use crest
+
+const REST_X: f64 = 5.25
+const REST_Y: f64 = -1.5
+const FREEBOARD: f64 = 0.127
+
+pub type Columns {
+    samples: [u8; 425984]
+}
+
+pub type Surface {
+    height: f64,
+    air: f64,
+    forward: f64,
+    across: f64
+}
+
+pub type Observer {
+    x: f64 = REST_X,
+    y: f64 = REST_Y,
+    z: f64 = FREEBOARD,
+    vx: f64 = 0.0,
+    vz: f64 = 0.0,
+    pitch: f64 = 0.0,
+    roll: f64 = 0.0,
+    depth: f64 = 0.0,
+    wash: f64 = 0.0,
+    ready: bool = false
+}
+
+fn blend(a: f64, b: f64, t: f64) -> f64: a + (b - a) * t
+
+fn ease(t: f64) -> f64:
+    let k = min(1.0, max(0.0, t))
+    k * k * (3.0 - 2.0 * k)
+
+// Match GL_LINEAR sampling and the half-texel origin in the shared shader.
+fn swell(field: &[f32; 65536], size: f64, x: f64, y: f64) -> f64:
+    let u = x * 128.0 / size - 0.5
+    let v = y * 128.0 / size - 0.5
+    let i = (floor(u) as isize) & 127
+    let j = (floor(v) as isize) & 127
+    let right = (i + 1) & 127
+    let next = (j + 1) & 127
+    let t = u - floor(u)
+    let a = blend(field[4 * (j * 128 + i)] as f64, field[4 * (j * 128 + right)] as f64, t)
+    let b = blend(field[4 * (next * 128 + i)] as f64, field[4 * (next * 128 + right)] as f64, t)
+    blend(a, b, v - floor(v))
+
+extend Columns:
+    fn lookup(frame: isize, row: isize, u: f64, channel: isize) -> f64:
+        let i = ((frame * 16 + (row & 15)) * 128 + (u as isize)) * 2 + channel
+        blend(samples[i] as f64, samples[i + 2] as f64, u - floor(u)) / 255.0
+
+    fn sample(u: f64, v: f64, t: f64, channel: isize) -> f64:
+        let row = floor(v) as isize
+        let frame = t as isize
+        let a = blend(lookup(frame, row, u, channel), lookup(frame, row + 1, u, channel), v - floor(v))
+        let b = blend(lookup(frame + 1, row, u, channel), lookup(frame + 1, row + 1, u, channel), v - floor(v))
+        blend(a, b, t - floor(t))
+
+    fn breaker(rows: &[f32; 4096], x: f64, y: f64) -> (f64, f64):
+        let i = crest_index(y)
+        let time = rows[i] as f64
+        let q = (x - (rows[i + 1] as f64) + 7.0) / 11.0
+        if q <= 0.0 or q >= 1.0 or time < -0.686666667 or time > 2.74: return (0.0, 0.0)
+        let fade = ease(q / 0.12) * ease((1.0 - q) / 0.16) * ease((2.74 - time) / 0.88)
+        let u = min(126.999, max(0.0, q * 128.0 - 0.5))
+        let v = (y + 0.42 * sin(y * 0.53 + 0.5) + 0.1 * sin(y * 1.7 + 2.0)) * 16.0 / 5.6548656 - 0.5
+        let t = min(102.999, (time + 0.686666667) * 30.0)
+        let height = sample(u, v, t, 0) * 2.81 - 0.31
+        let gain = if height > 0.0: rows[i + 2] as f64 else: 1.0
+        (height * gain * fade, sample(u, v, t, 1) * fade)
+
+    pub fn water(rows: &[f32; 4096], sea: &[f32; 65536], wind: &[f32; 65536], x: f64, y: f64) -> Surface:
+        let (mid, air) = breaker(rows, x, y)
+        let (front, _) = breaker(rows, x - 0.32, y)
+        let (back, _) = breaker(rows, x + 0.32, y)
+        let (left, _) = breaker(rows, x, y - 0.32)
+        let (right, _) = breaker(rows, x, y + 0.32)
+        let support = (mid * 4.0 + front + back + left + right) / 8.0
+        let height = support + swell(sea, 43.0, x, y) + swell(wind, 11.3, x, y)
+        let forward = (front - back + swell(sea, 43.0, x - 0.32, y) - swell(sea, 43.0, x + 0.32, y)) / 0.64
+        let across = (right - left + swell(sea, 43.0, x, y + 0.32) - swell(sea, 43.0, x, y - 0.32)) / 0.64
+        Surface {height, air, forward, across}
+
+extend Observer:
+    pub mut fn follow(water: &Surface, dt: f64):
+        if not ready:
+            z = water.height + FREEBOARD
+            ready = true
+        // At impact a buoyant body cannot rise as fast as the breaking face.
+        // Entrained air reduces support. Drag damps the return to the surface.
+        let steps = (dt * 120.0) as isize + 1
+        let h = dt / (steps as f64)
+        for i in 0 .. steps:
+            let lift = 31.0 * (water.height + FREEBOARD - z) - 6.6 * vz - 6.0 * water.air
+            vz += h * min(2.55, max(-9.81, lift))
+            z += h * vz
+            let force = 3.0 * water.air + 2.0 * tanh(water.forward)
+            vx += h * (force - 1.65 * (x - REST_X) - 2.1 * vx)
+            x += h * vx
+            depth = water.height - z
+            let covered = ease((depth + 0.04) / 0.18)
+            wash = max(covered, wash * exp(-h * 3.9))
+            let tilt = 0.15 * tanh(water.forward) + 0.45 * covered - 0.082 * vz - 0.18 * wash * (1.0 - covered)
+            pitch = blend(pitch, tilt, 1.0 - exp(-h * 5.5))
+            let bank = 0.18 * tanh(water.across + 0.44 * water.forward) - 0.055 * vx
+            roll = blend(roll, bank, 1.0 - exp(-h * 6.0))
