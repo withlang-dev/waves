@@ -29,7 +29,7 @@ Build one target with `with build :aarch64` (alias for `:native`) or `with build
 
 - Both builds use With v0.16.1 on this machine. The project was initialized with `with init`.
 - Native uses macOS on ARM64, Apple clang, SDL2, OpenGL 4.1 and libwebp. The link script uses `sdl2-config` and looks for libwebp in the same installation prefix. This machine already had the libraries, so no Conan packages were needed.
-- Browser uses `wasm-ld`, WebGL 2, WebP decoding and the OES_texture_float_linear extension. The 104 density and aeration layers alone use about 263 MiB of GPU storage. Serve the directory over HTTP.
+- The browser build uses `wasm-ld`. Viewing it requires WebGL 2 and WebP decoding. Serve the directory over HTTP. Phones use smaller wave textures and a lower rendering resolution to reduce GPU load. The viewer automatically uses 16-bit floats when 32-bit texture filtering is unavailable.
 - Browser acceptance uses Node, Playwright and Chromium. See [test setup](uat/README.md).
 
 ## Verify

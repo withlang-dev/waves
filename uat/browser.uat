@@ -7,3 +7,5 @@ expect exit: 0
 expect stdout contains: Browser UAT passed
 expect file out/browser.png exists
 expect file out/browser-underwater.png exists
+expect file out/mobile.png exists
+expect file out/mobile-underwater.png exists

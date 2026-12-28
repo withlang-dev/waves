@@ -23,6 +23,14 @@ The recorded wave still supplies the breaking motion. [tools/columns.py](tools/c
 
 The source uses 103 named base passes. This port uses a single ocean draw and a spray draw. The camera is a passive buoyancy model. The sea bands are lower resolution and the foam, spray, light transport, caustics and underwater scattering are approximations. It omits the original swimmer controls, separate shallow-water solver, audio and cinematic processing.
 
+## Mobile rendering
+
+The WebGL 2 host uses filterable 16-bit float textures for the crest, spectral fields and sky when the GPU lacks `OES_texture_float_linear`. The With simulation keeps its original precision.
+
+On coarse-pointer devices, GPUs without that extension and GPUs limited to textures smaller than 2,304 pixels, the browser halves the X and Z dimensions of each density and aeration slice. The two arrays use about 66 MiB instead of 263 MiB. All 104 frames and every slice along the crest are retained. The shader reads the actual texture dimensions so interpolation stays inside each tile.
+
+The compact renderer traces at most one ray per CSS pixel with a budget of about 360,000 pixels per frame. The canvas still fills the viewport in both orientations.
+
 ## Data and ABI
 
 [tools/record.py](tools/record.py) derives the constant tables in [record.with](src/record.with) from vol.json and the deterministic bed parameters in crest.js. Run it after updating those inputs. The two platform hosts use the same little-endian memory layout.

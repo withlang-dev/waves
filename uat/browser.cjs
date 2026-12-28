@@ -49,11 +49,11 @@ function serve(req, res) {
   });
 }
 
-async function capture(page) {
+async function capture(page, label) {
   await page.waitForFunction(() => window.waveTest || !document.querySelector('#error').hidden, null, {timeout:120000});
   const failure = await page.locator('#error').textContent();
   assert.equal(failure, '', 'Render failed: ' + failure);
-  await page.screenshot({path:path.join(root, 'browser.png')});
+  await page.screenshot({path:path.join(root, label+'.png'),scale:'css'});
   const stats = await page.evaluate(() => {
     const {render, engine} = window.waveTest;
     const canvas = document.querySelector('canvas');
@@ -118,7 +118,7 @@ async function capture(page) {
   assert(stats.changed > stats.pixels * .01, 'Ocean failed to animate: ' + JSON.stringify(stats));
   assert(stats.times[1] > stats.times[0] && stats.times[2] === stats.times[0], 'Bad With clock: ' + JSON.stringify(stats));
   assert.equal(stats.mismatch, 0, 'Reinitialization changed the same frame');
-  console.log('Rendered frames', JSON.stringify(stats));
+  console.log(label, JSON.stringify(stats));
 
   await page.evaluate(() => {
     const {render, engine} = window.waveTest;
@@ -128,7 +128,7 @@ async function capture(page) {
     for (let i=0; i<13; i++) engine.step(.1, canvas.width, canvas.height);
     render(.1);
   });
-  await page.screenshot({path:path.join(root, 'browser-underwater.png')});
+  await page.screenshot({path:path.join(root, label+'-underwater.png'),scale:'css'});
   for (const viewport of [{width:292,height:344}, {width:480,height:166}]) {
     await page.setViewportSize(viewport);
     const result = await page.evaluate(() => {
@@ -153,6 +153,16 @@ async function capture(page) {
   }
 }
 
+// Simulate an Android browser that only exposes core WebGL 2 filtering.
+// Leave the actual WebGL context, shader compilation, uploads and draws intact.
+function withoutFloatLinear() {
+  const proto = WebGL2RenderingContext.prototype;
+  const getExtension = proto.getExtension;
+  proto.getExtension = function(name) {
+    return name === 'OES_texture_float_linear' ? null : getExtension.call(this, name);
+  };
+}
+
 async function main() {
   const {chromium} = playwright();
   const server = http.createServer(serve);
@@ -161,25 +171,31 @@ async function main() {
     await new Promise((resolve,reject) => server.once('error',reject).listen(0,'127.0.0.1',resolve));
     browser = await chromium.launch({headless:true, executablePath:executable(chromium),
       args:['--enable-unsafe-swiftshader','--use-angle=swiftshader']});
-    const page = await browser.newPage({viewport:{width:360,height:204},deviceScaleFactor:1});
     const origin = 'http://127.0.0.1:' + server.address().port;
     const failures = [];
-    page.on('pageerror',e=>failures.push(e.message));
-    page.on('console',message => { if (message.type()==='error') failures.push(message.text()); });
-    await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
-    await page.goto(origin + '/?uat');
-    await capture(page);
-    // Exercise unassisted playback on the normal URL as well as the inspection clock.
-    await page.setViewportSize({width:432, height:246});
-    await page.goto(origin + '/');
-    await page.waitForFunction(() => document.querySelector('canvas').width === 432 ||
-      !document.querySelector('#error').hidden, null, {timeout:120000});
-    assert.equal(await page.locator('#error').textContent(), '');
-    assert.equal(await page.locator('body').innerText(), '');
-    assert.equal(await page.locator('button,input,select,video').count(), 0);
-    const live = await page.screenshot();
-    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-    assert(!live.equals(await page.screenshot()), 'Normal playback is static');
+    async function scenario(label, options) {
+      const page = await browser.newPage(options);
+      page.on('pageerror',e=>failures.push(e.message));
+      page.on('console',message => { if (message.type()==='error') failures.push(message.text()); });
+      await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+      if (options.isMobile) await page.addInitScript(withoutFloatLinear);
+      await page.goto(origin + '/?uat');
+      await capture(page, label);
+      // Exercise unassisted playback on the normal URL as well as the inspection clock.
+      await page.setViewportSize({width:432, height:246});
+      await page.goto(origin + '/');
+      await page.waitForFunction(() => document.querySelector('canvas').width === 432 ||
+        !document.querySelector('#error').hidden, null, {timeout:120000});
+      assert.equal(await page.locator('#error').textContent(), '');
+      assert.equal(await page.locator('body').innerText(), '');
+      assert.equal(await page.locator('button,input,select,video').count(), 0);
+      const live = await page.screenshot();
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      assert(!live.equals(await page.screenshot()), 'Normal playback is static');
+      await page.close();
+    }
+    await scenario('browser',{viewport:{width:360,height:204},deviceScaleFactor:1});
+    await scenario('mobile',{viewport:{width:320,height:640},deviceScaleFactor:3,isMobile:true,hasTouch:true});
     assert.deepEqual(failures, []);
     console.log('Browser UAT passed in Chromium ' + browser.version() + ' · out/browser.png');
   } finally {
