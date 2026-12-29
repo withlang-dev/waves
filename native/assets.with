@@ -1,0 +1,51 @@
+// The recorded fields are little endian. Decode into the engine's typed
+// arrays so only the browser loader needs to know the layout of State.
+use engine
+use std.fs
+use std.process
+use c_import ("webp/decode.h")
+
+contract webp:
+    fn WebPGetInfo
+        buffer param 0 len param 1
+        fills param 2
+        fills param 3
+    fn WebPDecodeRGBInto
+        buffer param 0 len param 1
+        buffer param 2 capacity param 3
+pub fn fail(reason: & str) -> Never:
+    eprint(f"waves: {reason}")
+    process.exit_code(1)
+
+pub fn record_bytes(path: & str, size: isize) -> List[u8]:
+    let Ok(data) = fs.read_bytes(path) else fail(f"cannot read {path}")
+    if data.len() != size: fail(f"wrong record size for {path}")
+    data
+
+fn signed_pair(data: [] u8, i: isize) -> i16:
+    ((data[i] as u16) | ((data[i + 1] as u16) << 8)) as i16
+
+pub fn load_records(mut s: State):
+    let columns = record_bytes("data/columns.bin", s.columns.samples.len())
+    for i in 0 .. columns.len(): s.columns.samples[i] = columns[i]
+
+    let data = record_bytes("resources/spray.bin", 12 * s.particles.len())
+    for i in 0 .. s.particles.len():
+        let p = 12 * i
+        s.particles[i] = Launch {
+            x: signed_pair(data, p),
+            y: signed_pair(data, p + 2),
+            z: signed_pair(data, p + 4),
+            vx: signed_pair(data, p + 6),
+            vy: signed_pair(data, p + 8),
+            vz: signed_pair(data, p + 10),
+        }
+
+// Pages are vertical stacks of slices, including a shorter final page.
+pub fn decode_page(path: & str, width: i32, height: i32) -> List[u8]:
+    let Ok(data) = fs.read_bytes(path) else fail(f"cannot read {path}")
+    let (ok, w, h) = WebPGetInfo(data)
+    if ok == 0 or w != width or h != height: fail(f"invalid atlas dimensions in {path}")
+    var rgb = [0 as u8 for _ in 0 .. (3 * w * h) as isize]
+    if WebPDecodeRGBInto(data, rgb, 3 * w) == null: fail(f"cannot decode {path}")
+    rgb

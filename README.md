@@ -25,10 +25,16 @@ python3 -m http.server 8097 --bind 127.0.0.1 --directory out/site
 
 Build one target with `with build :aarch64` (alias for `:native`) or `with build :wasm`. The native program reads data and shaders relative to its location in `out/bin`. The browser build in `out/site` contains its own data, shaders and WASM. Both run locally without requesting files from the original website.
 
+## How the app starts
+
+On macOS, [`fn main`](native/host.with) opens a resizable SDL2 window and runs the drawing loop in With. The native code uses `c_import` and With Contract Language (WCL) contracts for SDL2, OpenGL and WebP. The contracts describe who owns the window and graphics context, when they are released and how buffers are passed to the libraries.
+
+In the browser, [JavaScript](web/app.js) schedules animation frames and WebGL draws them. [web/exports.with](web/exports.with) contains the WebAssembly entry points. Both builds call the [same With simulation](src/engine.with).
+
 ## Prerequisites
 
 - Both builds use With v0.16.1 on this machine. The project was initialized with `with init`.
-- Native uses macOS on ARM64, Apple clang, SDL2, OpenGL 4.1 and libwebp. The link script uses `sdl2-config` and looks for libwebp in the same installation prefix. This machine already had the libraries, so no Conan packages were needed.
+- Native uses macOS on Apple Silicon, the macOS SDK, SDL2, OpenGL 4.1 and libwebp. The With compiler reads the SDK and library headers directly. The build looks for both libraries under `sdl2-config --prefix`.
 - The browser build uses `wasm-ld`. Viewing it requires WebGL 2 and WebP decoding. Serve the directory over HTTP. Phones use smaller wave textures and a lower rendering resolution to reduce GPU load. The viewer automatically uses 16-bit floats when 32-bit texture filtering is unavailable.
 - Browser acceptance uses Node, Playwright and Chromium. See [test setup](uat/README.md).
 

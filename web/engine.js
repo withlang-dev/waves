@@ -50,7 +50,6 @@ export async function loadEngine() {
   if (missing > 0) memory.grow(Math.ceil(missing / 65536));
   const storage = new Uint8Array(memory.buffer, base, size);
   storage.fill(0);
-  storage.set(lip, api.wave_lip_offset());
   storage.set(spray, api.wave_spray_offset());
   storage.set(columns, api.wave_columns_offset());
   api.wave_init(base);

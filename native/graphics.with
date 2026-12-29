@@ -1,0 +1,276 @@
+// macOS OpenGL 4.1. The context is current for the lifetime of the renderer.
+use assets
+use engine
+use std.fs
+use std.mem
+use c_import ("OpenGL/gl3.h", link: "framework:OpenGL")
+
+contract gl:
+    fn glGenTextures
+        param 0 fixed 1
+        fills param 1
+    fn glDeleteTextures
+        param 0 fixed 1
+        reads param 1
+    fn glGenVertexArrays
+        param 0 fixed 1
+        fills param 1
+    fn glDeleteVertexArrays
+        param 0 fixed 1
+        reads param 1
+    fn glGenBuffers
+        param 0 fixed 1
+        fills param 1
+    fn glDeleteBuffers
+        param 0 fixed 1
+        reads param 1
+    fn glGetShaderiv
+        param 1 fixed GL_COMPILE_STATUS
+        fills param 2
+    fn glGetProgramiv
+        param 1 fixed GL_LINK_STATUS
+        fills param 2
+    fn glGetShaderInfoLog
+        param 2 fixed null
+        buffer param 3 capacity param 1
+    fn glGetProgramInfoLog
+        param 2 fixed null
+        buffer param 3 capacity param 1
+    fn glGetUniformLocation
+        text param 1
+    fn glVertexAttribPointer
+        param 5 fixed null
+    fn glTexImage2D
+        param 8 fixed null
+    fn glTexImage3D
+        param 9 fixed null
+    fn glBufferData
+        buffer param 2 len param 1
+    domain context thread
+    fn glGetString
+        returns borrow CStr from domain context
+
+fn check_gl(operation: & str):
+    let code = glGetError()
+    if code != GL_NO_ERROR: fail(f"OpenGL error {code} during {operation}")
+
+pub fn clear_window:
+    let version = glGetString(GL_VERSION).map(it.to_str_lossy()) ?? "unknown"
+    let gpu = glGetString(GL_RENDERER).map(it.to_str_lossy()) ?? "unknown"
+    print(f"OpenGL {version} on {gpu}")
+    glClearColor(0.02, 0.05, 0.08, 1.0)
+    glClear(GL_COLOR_BUFFER_BIT)
+
+fn shader(stage: u32, path: & str) -> u32:
+    let Ok(body) = fs.read_file(path) else fail(f"cannot read {path}")
+    let source = "#version 410 core\n" ++ body
+    let handle = glCreateShader(stage)
+    // GL copies one string, described by parallel pointer and length arrays.
+    let text = source.as_bytes().as_ptr() as * const c_char
+    let length = source.len32()
+    unsafe {glShaderSource(handle, 1, & raw const text, & raw const length)}
+    glCompileShader(handle)
+    if glGetShaderiv(handle) == 0:
+        var log: [u8; 8192] = [0; 8192]
+        glGetShaderInfoLog(handle, log)
+        fail(f"compiling {path}\n{log_text(log)}")
+    handle
+
+fn log_text(log: [] u8) -> str:
+    var n = 0
+    while n < log.len() and log[n] != 0: n += 1
+    str.from_utf8_lossy(log[0 .. n])
+
+type Program {id: u32, uniforms: i32}
+
+fn location(id: u32, name: & str) -> i32:
+    let loc = glGetUniformLocation(id, name)
+    if loc < 0: fail(f"missing shader uniform {name}")
+    loc
+
+fn program(name: & str) -> Program:
+    let vs = shader(GL_VERTEX_SHADER as u32, f"shaders/{name}.vert")
+    defer: glDeleteShader(vs)
+    let fs_id = shader(GL_FRAGMENT_SHADER as u32, f"shaders/{name}.frag")
+    defer: glDeleteShader(fs_id)
+    let id = glCreateProgram()
+    glAttachShader(id, vs)
+    glAttachShader(id, fs_id)
+    glLinkProgram(id)
+    if glGetProgramiv(id) == 0:
+        var log: [u8; 8192] = [0; 8192]
+        glGetProgramInfoLog(id, log)
+        fail(f"linking {name}\n{log_text(log)}")
+    Program {id, uniforms: location(id, "U[0]")}
+
+const ARRAY: u32 = GL_TEXTURE_2D_ARRAY as u32
+
+// The names match the sampler uniforms in ocean.frag.
+enum Sampler: i32 {VOL, AER, LIP, VEL, YT, SEA, SKY}
+
+fn activate(unit: Sampler): glActiveTexture((GL_TEXTURE0 as u32) + (unit as u32))
+
+// WCL pairs a data pointer with a single count. GL derives this byte
+// count from the pixel format, dimensions and unpack alignment instead.
+fn slices(first: i32, w: i32, h: i32, count: i32, format: i32, pixels: [] u8):
+    let channels = match format:
+        GL_RED => 1
+        GL_RG => 2
+        GL_RGB => 3
+        _ => fail("unsupported byte texture format")
+    if pixels.len() != (w as isize) * h * count * channels: fail("wrong texture size")
+    unsafe {glTexSubImage3D(ARRAY, 0, 0, 0, first, w, h, count, format as u32, GL_UNSIGNED_BYTE, pixels.as_ptr())}
+
+fn atlas(prefix: & str, width: i32, height: i32, per_page: i32):
+    glTexImage3D(ARRAY, 0, GL_R8, width, height, 104, 0, GL_RED, GL_UNSIGNED_BYTE)
+    check_gl("allocating wave texture array")
+    var start: i32 = 0
+    while start < 104:
+        let count = min(per_page, 104 - start)
+        let page = start / per_page
+        let suffix = if page < 10: f"0{page}" else: f"{page}"
+        let path = f"resources/{prefix}{suffix}.webp"
+        let rgb = decode_page(path, width, height * count)
+        // GL extracts red from packed RGB into R8, retaining source row order.
+        slices(start, width, height, count, GL_RGB, rgb)
+        check_gl(path)
+        start += count
+
+fn upload(unit: Sampler):
+    match unit:
+        .VOL => atlas("d", 1024, 2304, 7)
+        .AER => atlas("a", 512, 576, 28)
+        .LIP => {
+            let lip = record_bytes("resources/lip.bin", 256 * 72 * 145)
+            glTexImage3D(ARRAY, 0, GL_R8, 256, 72, 145, 0, GL_RED, GL_UNSIGNED_BYTE)
+            slices(0, 256, 72, 145, GL_RED, lip)
+        }
+        .VEL => {
+            let vel = record_bytes("resources/vel.bin", 64 * 18 * 104 * 2)
+            glTexImage3D(ARRAY, 0, GL_RG8, 64, 18, 104, 0, GL_RG, GL_UNSIGNED_BYTE)
+            slices(0, 64, 18, 104, GL_RG, vel)
+        }
+        .YT => glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1024, 1, 0, GL_RGBA, GL_FLOAT)
+        .SEA => {
+            glTexParameteri(ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT)
+            glTexParameteri(ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT)
+            glTexImage3D(ARRAY, 0, GL_RGBA32F, 128, 128, 3, 0, GL_RGBA, GL_FLOAT)
+        }
+        .SKY => {
+            // The sky record starts with a 256 x 64 x RGB32F radiance table.
+            let sky = record_bytes("resources/sky.bin", (256 * 64 + 32 * 32) * 3 * 4)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, 256, 64, 0, GL_RGB, GL_FLOAT)
+            unsafe {glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 64, GL_RGB, GL_FLOAT, sky.as_ptr())}
+        }
+
+fn bind_textures(id: u32) -> [u32; 7]:
+    var textures: [u32; 7]
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+    glUseProgram(id)
+    for unit in Sampler:
+        let name = f"{unit}"
+        let target = if unit in [.YT,.SKY]: GL_TEXTURE_2D as u32 else: ARRAY
+        glUniform1i(location(id, name), unit as i32)
+        activate(unit)
+        let texture = glGenTextures()
+        textures[unit as isize] = texture
+        glBindTexture(target, texture)
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        upload(unit)
+        check_gl(name)
+    textures
+
+pub type Renderer {
+    ocean: Program,
+    spray: Program,
+    textures: [u32; 7],
+    vao: u32,
+    buffer: u32
+}
+
+pub fn renderer -> Renderer:
+    let ocean = program("ocean")
+    let spray = program("spray")
+    let textures = bind_textures(ocean.id)
+    let vao = glGenVertexArrays()
+    glBindVertexArray(vao)
+    let buffer = glGenBuffers()
+    glBindBuffer(GL_ARRAY_BUFFER, buffer)
+    glEnableVertexAttribArray(0)
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, size_of[SprayPoint]() as i32)
+    glEnable(GL_PROGRAM_POINT_SIZE)
+    glEnable(GL_DEPTH_TEST)
+    glDepthFunc(GL_LEQUAL)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    check_gl("setting up renderer")
+    Renderer {ocean, spray, textures, vao, buffer}
+
+impl Drop for Renderer:
+    move fn drop():
+        for texture in textures: glDeleteTextures(texture)
+        glDeleteBuffers(buffer)
+        glDeleteVertexArrays(vao)
+        glDeleteProgram(ocean.id)
+        glDeleteProgram(self.spray.id)
+
+// These GL counts are in texels and vec4s. Fixed array types ensure the
+// complete ranges are readable for each synchronous upload.
+fn field(layer: i32, values: & [f32; 65536]):
+    unsafe {glTexSubImage3D(ARRAY, 0, 0, 0, layer, 128, 128, 1, GL_RGBA, GL_FLOAT, & raw const values[0])}
+
+fn uniforms(p: & Program, values: & [f32; 64]):
+    glUseProgram(p.id)
+    unsafe {glUniform4fv(p.uniforms, 16, & raw const values[0])}
+
+extend Renderer:
+    pub fn draw(mut s: State, dt: f64, w: i32, h: i32):
+        let points = advance(s, dt, w, h)
+        glViewport(0, 0, w, h)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        activate(.YT)
+        unsafe {glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 1, GL_RGBA, GL_FLOAT, & raw const s.rows[0])}
+        activate(.SEA)
+        field(0, s.sea)
+        field(1, s.wind)
+        field(2, s.ripple)
+        uniforms(ocean, s.u)
+        glDrawArrays(GL_TRIANGLES, 0, 3)
+        if points > 0:
+            if points > s.drops.len(): fail("invalid spray count")
+            uniforms(self.spray, s.u)
+            // SprayPoint is repr(C), four floats, with no padding.
+            let n = points * (size_of[SprayPoint]() as isize)
+            let vertices = unsafe {mem.slice(& raw const s.drops[0] as * const u8, n)}
+            glBufferData(GL_ARRAY_BUFFER, vertices, GL_STREAM_DRAW)
+            glEnable(GL_BLEND)
+            glDepthMask(GL_FALSE)
+            glDrawArrays(GL_POINTS, 0, points as i32)
+            glDepthMask(GL_TRUE)
+            glDisable(GL_BLEND)
+        check_gl("drawing wave")
+
+// Read the back buffer only for --uat. The default pack alignment is four
+// bytes, so RGBA8 and float depth both occupy exactly four bytes per pixel.
+pub fn read_back(w: i32, h: i32) -> (List[u8], f64):
+    if w <= 0 or h <= 0: fail("invalid readback dimensions")
+    // GL_VIEWPORT returns exactly four integers.
+    var viewport: [i32; 4]
+    unsafe {glGetIntegerv(GL_VIEWPORT, & raw mut viewport[0])}
+    if viewport[0] != 0 or viewport[1] != 0 or viewport[2] != w or viewport[3] != h:
+        fail("viewport does not fill the drawable")
+    let count = (w as isize) * (h as isize)
+    var rgba = [0 as u8 for _ in 0 .. 4 * count]
+    var depth = [0.0 as f32 for _ in 0 .. count]
+    glReadBuffer(GL_BACK)
+    unsafe:
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_mut_ptr())
+        glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, depth.as_mut_ptr())
+    check_gl("reading the back buffer")
+    // Submerged rays write zero depth to hide airborne spray.
+    var wet = 0
+    for z in depth:
+        if z == 0.0: wet += 1
+    (rgba, (wet as f64) / (count as f64))

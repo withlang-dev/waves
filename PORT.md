@@ -2,7 +2,7 @@
 
 ## What runs where
 
-The entry points in [src/main.with](src/main.with) are compiled twice. The macOS build links With objects to a small [SDL2 and OpenGL host](native/host.c). The [browser host](web/engine.js) instantiates the WASM exports, and [WebGL 2](web/gpu.js) provides texture upload and drawing. The browser imports only math functions and the With panic handler. Both hosts use the same [GLSL files](shaders/). There is no embedded web view in the native program.
+[src/engine.with](src/engine.with) implements the simulation for both targets. The [native With application](native/host.with) owns the SDL2 event loop. The [browser loader](web/engine.js) instantiates the WebAssembly module and [WebGL 2](web/gpu.js) draws each frame. The module imports math functions and the With panic handler. Both renderers compile the same [GLSL files](shaders/).
 
 | Stage | Captured source | Implementation |
 |---|---|---|
@@ -31,15 +31,24 @@ On coarse-pointer devices, GPUs without that extension and GPUs limited to textu
 
 The compact renderer traces at most one ray per CSS pixel with a budget of about 360,000 pixels per frame. The canvas still fills the viewport in both orientations.
 
-## Data and ABI
+## Native resources and data
 
-[tools/record.py](tools/record.py) derives the constant tables in [record.with](src/record.with) from vol.json and the deterministic bed parameters in crest.js. Run it after updating those inputs. The two platform hosts use the same little-endian memory layout.
+[`fn main`](native/host.with) creates the SDL2 window and OpenGL context through `c_import`. The SDL contract makes the context borrow the window. When the application exits the render loop, With drops the renderer, then the context, then the window before calling `SDL_Quit`.
 
-- Allocate one aligned zeroed block per view with the byte count returned by `wave_size()`. Browser memory starts at the aligned exported heap base. Native uses calloc.
-- Copy spray.bin, lip.bin and columns.bin at `wave_spray_offset()`, `wave_lip_offset()` and `wave_columns_offset()` respectively. The host uploads the remaining texture files directly.
-- Call `wave_init(state)`, then `wave_step(state, seconds, width, height)` on one render thread. Seconds is a frame delta capped at 0.1. A zero delta redraws without advancing.
-- The first 16 vec4 values are uniforms. They are followed by 1,024 crest samples, three 128 × 128 spectral fields and space for 49,152 spray points. Each item in these ranges is a four-float vector. `U[1]` contains eye position and yaw. `U[2]` holds pitch, the vertical half-angle tangent, roll and estimated immersion depth in metres. Positive depth means submerged. `U[3].xy` hold the wash and air fractions. `U[5].x` gives the number of spray points.
+The host owns a boxed view and calls `initialize` and `advance` on its `State`. [The loader](native/assets.with) reads the buoyancy columns and decodes the signed little-endian spray samples into typed fields. Its WebP contract pairs input lengths and output capacities with their buffers. Both renderers send the lip, velocity and sky textures directly to the GPU.
 
-Both exported operations take `mut s: State` directly. With 0.16.1 passes this mutable place by address on both targets. The engine contains no raw pointer dereferences or `unsafe` blocks. The native and browser hosts must still supply a live, aligned allocation of the returned size with exclusive access for the duration of each call. The engine retains no host references. WCL §31.2 and §31.8.3 describe `updates param` for C header imports. These entry points export With functions to foreign callers.
+The [OpenGL contract](native/graphics.with) models individual object creation and deletion, shader status queries, log buffers, uniform names and vertex buffer uploads. The remaining `unsafe` operations are confined to that file. They cover shader source pointers, the byte view of packed spray vertices and transfers whose sizes depend on the GL format, dimensions or query. The acceptance run uses [With’s PNG encoder](native/checks.with) to save the back buffer.
 
-For a different capture, check the fixed record sizes and atlas dimensions in [the browser loader](web/engine.js), [texture upload](web/gpu.js) and [native host](native/host.c) before regenerating tables.
+## WebAssembly interface
+
+[web/exports.with](web/exports.with) contains the five `c_export` functions used by [web/engine.js](web/engine.js). The native build excludes this module.
+
+- Allocate one aligned zeroed block per view with the byte count returned by `wave_size()`. Browser memory starts at the aligned exported heap base.
+- Copy `spray.bin` and `columns.bin` to `wave_spray_offset()` and `wave_columns_offset()` within that block.
+- Call `wave_init(state)`, then `wave_step(state, seconds, width, height)` with exclusive access to the state during each call. The engine caps the frame delta at 0.1 seconds. A zero delta redraws without advancing.
+
+The first 16 vec4 values are uniforms. They are followed by 1,024 crest samples, three 128 × 128 spectral fields and space for 49,152 spray points. Each item in these ranges is a four-float vector. `U[1]` contains eye position and yaw. `U[2]` holds pitch, the vertical half-angle tangent, roll and estimated immersion depth in metres. Positive depth means submerged. `U[3].xy` hold the wash and air fractions. `U[5].x` gives the number of spray points.
+
+## Updating the recordings
+
+[tools/record.py](tools/record.py) derives the constant tables in [record.with](src/record.with) from vol.json and the deterministic bed parameters in crest.js. Run it after updating those inputs. Check the fixed record sizes and atlas dimensions in [the browser loader](web/engine.js), [WebGL uploads](web/gpu.js), [native loader](native/assets.with) and [OpenGL uploads](native/graphics.with) before regenerating the tables.

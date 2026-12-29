@@ -7,12 +7,14 @@ fn host_build(ctx: ActionCtx) -> i32:
 fn engine(name: str, product: str) -> Target:
     var t = target_new(.Action, name, "").output(product)
     t.action = host_build
-    t.input("src/main.with").input("src/camera.with").input("src/record.with").input("src/spectrum.with").input("src/crest.with").input("tools/build.sh")
+    t.input("src/engine.with").input("src/camera.with").input("src/record.with").input("src/spectrum.with").input("src/crest.with").input("tools/build.sh")
 
 comptime with BuildCtx as ctx:
 pub fn build -> Build:
-    let native = engine("native", "out/bin/waves").input("native/host.c").input("native/link.sh")
-    var wasm = engine("wasm", "out/site/waves.wasm").input("tools/wasm-imports.txt")
+    var native = engine("native", "out/bin/waves")
+    for file in ["host", "assets", "graphics", "checks"]:
+        native = native.input("native/" ++ file ++ ".with")
+    var wasm = engine("wasm", "out/site/waves.wasm").input("web/exports.with").input("tools/wasm-imports.txt")
     // Declare every staged asset so a partially removed site is rebuilt.
     for file in ["index.html", "engine.js", "gpu.js", "app.js"]:
         wasm = wasm.input("web/" ++ file).extra_output("out/site/" ++ file)

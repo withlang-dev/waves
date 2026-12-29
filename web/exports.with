@@ -1,0 +1,19 @@
+// Only the browser needs to locate fields in WebAssembly linear memory.
+use engine
+
+@[c_export("wave_size")]
+pub fn wave_size() -> i32: size_of[State]() as i32
+
+@[c_export("wave_spray_offset")]
+pub fn wave_spray_offset() -> i32: offsetof[State](particles) as i32
+
+@[c_export("wave_columns_offset")]
+pub fn wave_columns_offset() -> i32: offsetof[State](columns) as i32
+
+@[c_export("wave_init")]
+pub fn wave_init(mut s: State): initialize(s)
+
+@[c_export("wave_step")]
+pub fn wave_step(mut s: State, dt: f64, width: i32, height: i32):
+    let points = advance(s, dt, width, height)
+    s.u[20] = points as f32

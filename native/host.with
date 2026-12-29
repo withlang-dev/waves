@@ -1,0 +1,201 @@
+// Native entry point. SDL owns the window and its dependent GL context.
+use std.process
+use engine
+use assets
+use graphics
+use checks
+
+// SDL_cpuinfo.h otherwise pulls in the unrelated ARM intrinsic definitions.
+use c_import ("
+#define SDL_DISABLE_ARM_NEON_H 1
+#include <SDL2/SDL.h>
+")
+use c_import ("unistd.h")
+
+contract sdl:
+    domain errors thread
+    resource Window wraps * mut SDL_Window
+        from SDL_CreateWindow
+        drop SDL_DestroyWindow
+    resource Context wraps * mut c_void
+        from SDL_GL_CreateContext
+        drop SDL_GL_DeleteContext
+        borrows param 0
+    fn SDL_CreateWindow
+        of Window
+        rename open
+        text param 0
+    fn SDL_GL_CreateContext
+        of Window
+        rename context
+        lend
+    fn SDL_GetWindowFlags
+        of Window
+        rename flags
+        lend
+    fn SDL_GL_SwapWindow
+        of Window
+        rename swap
+        lend
+    fn SDL_GetWindowSize
+        of Window
+        rename dimensions
+        fills param 1
+        fills param 2
+        lend
+    fn SDL_SetWindowSize
+        of Window
+        rename resize
+        lend
+    fn SDL_GL_GetDrawableSize
+        of Window
+        rename drawable
+        fills param 1
+        fills param 2
+        lend
+    fn SDL_GetDisplayUsableBounds
+        fills param 1
+    fn SDL_GetError
+        returns borrow CStr from domain errors
+    fn SDL_GetBasePath
+        text return, owned, freed by SDL_free
+
+contract paths:
+    fn chdir
+        text param 0
+fn video_error(operation: & str) -> Never:
+    let detail = SDL_GetError().map(it.to_str_lossy()) ?? "unknown SDL error"
+    fail(f"{operation}: {detail}")
+
+fn start_video:
+    if SDL_Init(SDL_INIT_VIDEO) < 0: video_error("SDL video")
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG)
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24)
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1)
+
+fn run(window: & Window, gpu: & Renderer, mut s: State):
+    let frequency = SDL_GetPerformanceFrequency() as f64
+    var previous = SDL_GetPerformanceCounter()
+    while true:
+        // SDL2 posts SDL_QUIT when the last window is closed. The viewer
+        // has no input controls, so the remaining events can be discarded.
+        SDL_PumpEvents()
+        if SDL_HasEvent(SDL_QUIT) != 0: break
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT)
+        let now = SDL_GetPerformanceCounter()
+        let dt = ((now - previous) as f64) / frequency
+        previous = now
+        let (w, h) = window.drawable()
+        if w < 1 or h < 1 or (window.flags() & (SDL_WINDOW_MINIMIZED as u32)) != 0:
+            SDL_Delay(40)
+            continue
+        gpu.draw(s, dt, w, h)
+        window.swap()
+
+fn capture(window: & Window, gpu: & Renderer, mut s: State, dt: f64) -> Frame:
+    SDL_PumpEvents()
+    let (w, h) = window.drawable()
+    if w < 1 or h < 1: fail("empty native drawable")
+    gpu.draw(s, dt, w, h)
+    if s.u[0] != w as f32 or s.u[1] != h as f32:
+        fail("engine resolution does not fill the drawable")
+    let (rgba, submerged) = read_back(w, h)
+    window.swap()
+    let frame = Frame {w, h, rgba, submerged}
+    frame.verify()
+    frame
+
+fn resize_window(window: & Window, width: i32, height: i32):
+    window.resize(width, height)
+    for _ in 0 .. 100:
+        SDL_PumpEvents()
+        let (w, h) = window.dimensions()
+        let (dw, dh) = window.drawable()
+        if w == width and h == height and dw > 0 and dh > 0: return
+        SDL_Delay(10)
+    fail(f"window did not resize to {width}x{height}")
+
+fn self_test(window: & Window, gpu: & Renderer, mut s: State):
+    if (window.flags() & (SDL_WINDOW_SHOWN as u32)) == 0: fail("window is hidden")
+    let (width, height) = window.dimensions()
+    let start = capture(window, gpu, s, 0.0)
+    let pixels = (start.w as isize) * (start.h as isize)
+    if start.submerged > 0.01 or s.eye.depth >= 0.0: fail("observer did not start above water")
+    start.save("out/native.png")
+    let clock = s.clock
+
+    for _ in 0 .. 5: advance(s, 0.1, start.w, start.h)
+    let crest = capture(window, gpu, s, 0.1)
+    crest.save("out/native-break.png")
+    let motion = start.changed(crest)
+    if s.clock == clock or motion < pixels / 100: fail("wave did not animate")
+
+    for _ in 6 .. 13: advance(s, 0.1, start.w, start.h)
+    let below = capture(window, gpu, s, 0.1)
+    print(f"At 1.4s the water covers {below.submerged * 100.0}% of the frame, estimated depth {s.eye.depth}m")
+    if below.submerged < 0.75 or s.eye.depth < 0.2 or s.eye.wash < 0.9:
+        fail("breaker missed the observer")
+    below.save("out/native-underwater.png")
+    for _ in 14 .. 16: advance(s, 0.1, start.w, start.h)
+    let rising = capture(window, gpu, s, 0.1)
+    rising.save("out/native-rising.png")
+    for _ in 17 .. 24: advance(s, 0.1, start.w, start.h)
+    let surface = capture(window, gpu, s, 0.1)
+    if surface.submerged > 0.05 or s.eye.depth > - 0.05 or s.eye.wash > 0.1:
+        fail("observer did not resurface")
+
+    resize_window(window, width * 2 / 3, height)
+    let narrow = capture(window, gpu, s, 0.0)
+    if narrow.w >= start.w or narrow.h != start.h: fail("drawable did not follow window resize")
+    resize_window(window, width, height)
+    initialize(s)
+    let restored = capture(window, gpu, s, 0.0)
+    let reset = start.changed(restored)
+    if s.clock != clock or reset > pixels / 1000:
+        fail(f"reinitialization differs by {reset} pixels")
+    print(f"PASS native {start.w}x{start.h} motion={motion} resized={narrow.w}x{narrow.h} reset={reset} out/native.png")
+
+// Keep the multi-megabyte simulation arrays on the heap.
+type View {state: State}
+
+fn main() -> i32:
+    let args = process.args()
+    let test = args.len() == 2 and args[1] == "--uat"
+    if args.len() != 1 and not test:
+        print("Usage: ./out/bin/waves [--uat]")
+        if args.len() == 2 and args[1] == "--help": return 0
+        return 1
+    // Find shaders and recordings relative to out/bin/waves, including
+    // launches outside the project directory.
+    let Some(base) = SDL_GetBasePath() else video_error("locating executable")
+    let Ok(directory) = str.from_utf8(base) else fail("invalid executable path")
+    if chdir(directory ++ "../..") != 0: fail("cannot locate project resources")
+
+    start_video()
+    defer: SDL_Quit()
+    let (status, desktop) = SDL_GetDisplayUsableBounds(0)
+    if status < 0: video_error("measuring display")
+    let fraction: i32 = if test: 2 else: 3
+    let center = SDL_WINDOWPOS_CENTERED as i32
+    let flags = (SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE) as u32
+    let width = desktop.w * fraction / 4
+    let height = desktop.h * fraction / 4
+    let Some(window) = Window.open("Waves", center, center, width, height, flags) else:
+        video_error("creating window")
+    let Some(context) = window.context() else video_error("OpenGL 4.1 required")
+    SDL_GL_SetSwapInterval(if test: 0 else: 1)
+    SDL_PumpEvents()
+    clear_window()
+    window.swap()
+
+    var empty: View
+    var view = Box.new(empty)
+    load_records(view.state)
+    initialize(view.state)
+    let gpu = renderer()
+    if test: self_test(window, gpu, view.state)
+    else: run(window, gpu, view.state)
+    return 0

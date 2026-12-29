@@ -1,0 +1,44 @@
+// Deterministic frame checks for the native acceptance run.
+use assets
+use std.png
+
+pub type Frame {
+    w: i32,
+    h: i32,
+    rgba: List[u8],
+    submerged: f64
+}
+
+extend Frame:
+    pub fn verify():
+        var low: i32 = 255
+        var high: i32 = 0
+        for pixel in 0 .. rgba.len() / 4:
+            let i = 4 * pixel
+            let level = ((rgba[i] as i32) + 2 * (rgba[i + 1] as i32) + (rgba[i + 2] as i32)) / 4
+            low = min(low, level)
+            high = max(high, level)
+        if high - low < 20: fail("insufficient rendered contrast")
+
+    pub fn changed(other: & Frame) -> isize:
+        if w != other.w or h != other.h: fail("frame dimensions changed")
+        var count = 0
+        for pixel in 0 .. rgba.len() / 4:
+            for c in 0 .. 3:
+                let i = 4 * pixel + c
+                let delta = (rgba[i] as i32) - (other.rgba[i] as i32)
+                if delta < - 2 or delta > 2:
+                    count += 1
+                    break
+        count
+
+    pub fn save(path: & str):
+        // OpenGL rows start at the bottom. Keep the same opaque RGB output
+        // even where translucent spray was blended over the water.
+        let stride = 4 * (w as isize)
+        var pixels = List[u8].with_capacity(rgba.len())
+        for y in 0 .. (h as isize):
+            let start = rgba.len() - (y + 1) * stride
+            for i in start .. start + stride: pixels.push(if i % 4 == 3: 255 as u8 else: rgba[i])
+        let image = Image {width: w as u32, height: h as u32, rgba: pixels}
+        if let Err(err) = png.write_rgba(path, image): fail(f"cannot save {path}: {err.message}")
